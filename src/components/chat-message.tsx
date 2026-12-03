@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from "react";
+import { memo, useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
 import { createMathPlugin } from "@streamdown/math";
@@ -7,8 +7,6 @@ import { cjk } from "@streamdown/cjk";
 import "katex/dist/katex.min.css";
 import type { Message } from "@/hooks/use-chat";
 import { useAnimatedText } from "@/hooks/use-animated-text";
-import { getCacheKey, getCachedHtml, setCachedHtml } from "@/hooks/use-rendered-cache";
-import { decompressHtml } from "@/lib/html-compression";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
@@ -52,6 +50,10 @@ function HighlightedText({ text, query }: { text: string; query?: string | null 
 }
 
 function convertMathDelimiters(md: string): string {
+  // Most messages do not contain LaTeX delimiters. Avoid splitting and
+  // rebuilding an ever-growing streaming response in that common case.
+  if (!md.includes("\\")) return md;
+
   const lines = md.split("\n");
   const result: string[] = [];
   let inCodeFence = false;
@@ -86,7 +88,6 @@ interface ChatMessageProps {
   onEdit: (id: string, content: string) => void;
   onResend: (id: string, content: string) => Promise<void>;
   onRegenerate: (id: string) => Promise<void>;
-  onCacheHtml?: (id: string, html: string) => void;
   searchHighlight?: string | null;
   onHighlightShown?: () => void;
 }
@@ -98,26 +99,14 @@ function ReasoningBlock({
   reasoning: string;
   isAnimating: boolean;
 }) {
-  const [isExpanded, setIsExpanded] = useState(isAnimating);
-  const wasAnimatingRef = useRef(false);
+  const [manuallyExpanded, setManuallyExpanded] = useState(false);
   const displayed = useAnimatedText(reasoning, isAnimating);
-
-  // Auto-expand while animating, collapse when animation ends
-  useLayoutEffect(() => {
-    if (isAnimating) {
-      setIsExpanded(true);
-      wasAnimatingRef.current = true;
-    } else if (wasAnimatingRef.current) {
-      // Thinking finished, collapse the block
-      setIsExpanded(false);
-      wasAnimatingRef.current = false;
-    }
-  }, [isAnimating]);
+  const isExpanded = isAnimating || manuallyExpanded;
 
   return (
     <div className="mb-3 rounded-lg border bg-muted/50">
       <button
-        onClick={() => setIsExpanded(!isExpanded)}
+        onClick={() => setManuallyExpanded((expanded) => !expanded)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm font-medium text-muted-foreground hover:text-foreground"
       >
         {isExpanded ? (
@@ -130,7 +119,11 @@ function ReasoningBlock({
       {isExpanded && (
         <div className="px-3 pb-3">
           <div className="prose dark:prose-invert max-w-none text-sm text-muted-foreground">
-            <Streamdown plugins={plugins} isAnimating={isAnimating}>
+            <Streamdown
+              plugins={plugins}
+              isAnimating={isAnimating}
+              mode={isAnimating ? "streaming" : "static"}
+            >
               {convertMathDelimiters(displayed)}
             </Streamdown>
           </div>
@@ -196,50 +189,20 @@ function removeHighlightsFromElement(element: HTMLElement) {
 }
 
 function AssistantBubble({
-  messageId,
   content,
   reasoning,
   isAnimating,
   highlightQuery,
-  storedHtml,
-  onCacheHtml,
 }: {
-  messageId: string;
   content: string;
   reasoning?: string;
   isAnimating: boolean;
   highlightQuery?: string | null;
-  /** Compressed HTML from v2 storage */
-  storedHtml?: string;
-  /** Callback to save compressed HTML to storage */
-  onCacheHtml?: (id: string, html: string) => void;
 }) {
   const displayed = useAnimatedText(content, isAnimating);
   const isRevealing = displayed.length < content.length;
   const isThinking = isAnimating && !content && !!reasoning;
   const contentRef = useRef<HTMLDivElement>(null);
-  const hasCapturedRef = useRef(false);
-
-  // Decompress stored HTML from v2 storage (async)
-  const [decompressedHtml, setDecompressedHtml] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (storedHtml && !isAnimating) {
-      decompressHtml(storedHtml).then(setDecompressedHtml);
-    } else {
-      setDecompressedHtml(null);
-    }
-  }, [storedHtml, isAnimating]);
-
-  // Check in-memory cache for pre-rendered HTML (fallback for v1 messages)
-  const cacheKey = useMemo(
-    () => (!isAnimating && content && !storedHtml ? getCacheKey(messageId, content) : null),
-    [messageId, content, isAnimating, storedHtml]
-  );
-  const memoryCachedHtml = cacheKey ? getCachedHtml(cacheKey) : undefined;
-
-  // The HTML to render (prefer stored > memory cache > parse)
-  const cachedHtml = decompressedHtml ?? memoryCachedHtml;
 
   // Memoize converted content to avoid recalculating on every render
   const convertedContent = useMemo(
@@ -247,45 +210,17 @@ function AssistantBubble({
     [displayed]
   );
 
-  // Capture and save HTML after streaming completes (for v2 storage)
-  useEffect(() => {
-    if (
-      !isAnimating &&
-      !isRevealing &&
-      !storedHtml &&
-      !hasCapturedRef.current &&
-      contentRef.current &&
-      onCacheHtml
-    ) {
-      hasCapturedRef.current = true;
-      // Wait for next frame to ensure render is complete
-      requestAnimationFrame(() => {
-        const html = contentRef.current?.innerHTML;
-        if (html && html.length > 0) {
-          // Save to in-memory cache as well
-          if (cacheKey) {
-            setCachedHtml(cacheKey, html);
-          }
-          // Notify parent to save to persistent storage
-          onCacheHtml(messageId, html);
-        }
-      });
-    }
-  }, [isAnimating, isRevealing, storedHtml, messageId, onCacheHtml, cacheKey]);
-
   // Apply text highlighting after render
   useEffect(() => {
     const el = contentRef.current;
     if (!el) return;
 
-    // Remove existing highlights first
-    removeHighlightsFromElement(el);
+    if (!highlightQuery) return;
 
-    // Apply new highlights if query exists
-    if (highlightQuery) {
-      highlightTextInElement(el, highlightQuery);
-    }
-  }, [highlightQuery, displayed, cachedHtml]);
+    removeHighlightsFromElement(el);
+    highlightTextInElement(el, highlightQuery);
+    return () => removeHighlightsFromElement(el);
+  }, [highlightQuery, displayed]);
 
   return (
     <div>
@@ -293,13 +228,11 @@ function AssistantBubble({
         <ReasoningBlock reasoning={reasoning} isAnimating={isThinking} />
       )}
       <div ref={contentRef} className="prose dark:prose-invert max-w-none text-sm">
-        {cachedHtml ? (
-          // Use cached HTML - instant render
-          <div dangerouslySetInnerHTML={{ __html: cachedHtml }} />
-        ) : displayed ? (
+        {displayed ? (
           <Streamdown
             plugins={plugins}
             isAnimating={isAnimating || isRevealing}
+            mode={isAnimating || isRevealing ? "streaming" : "static"}
           >
             {convertedContent}
           </Streamdown>
@@ -452,7 +385,6 @@ export const ChatMessage = memo(function ChatMessage({
   onEdit,
   onResend,
   onRegenerate,
-  onCacheHtml,
   searchHighlight,
   onHighlightShown,
 }: ChatMessageProps) {
@@ -468,13 +400,17 @@ export const ChatMessage = memo(function ChatMessage({
   // Scroll to first matching message and highlight it
   useEffect(() => {
     if (hasMatch && searchHighlight && messageRef.current) {
-      setHighlightQuery(searchHighlight);
-      messageRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
-      onHighlightShown?.();
-
-      // Remove highlight after animation
-      const timer = setTimeout(() => setHighlightQuery(null), 2000);
-      return () => clearTimeout(timer);
+      let hideTimer: number | undefined;
+      const frameId = requestAnimationFrame(() => {
+        setHighlightQuery(searchHighlight);
+        messageRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        onHighlightShown?.();
+        hideTimer = window.setTimeout(() => setHighlightQuery(null), 2000);
+      });
+      return () => {
+        cancelAnimationFrame(frameId);
+        if (hideTimer !== undefined) clearTimeout(hideTimer);
+      };
     }
   }, [hasMatch, searchHighlight, onHighlightShown]);
 
@@ -482,7 +418,7 @@ export const ChatMessage = memo(function ChatMessage({
     <div
       ref={messageRef}
       className={cn(
-        "px-4 py-4 transition-colors duration-500",
+        "chat-message px-4 py-4 transition-colors duration-500",
         isUser && "flex justify-end",
         highlightQuery && "bg-yellow-100 dark:bg-yellow-900/30"
       )}
@@ -504,13 +440,10 @@ export const ChatMessage = memo(function ChatMessage({
         ) : (
           <div className="group/msg">
             <AssistantBubble
-              messageId={message.id}
               content={message.content}
               reasoning={message.reasoning}
               isAnimating={isAnimating}
               highlightQuery={highlightQuery}
-              storedHtml={message.cachedHtml}
-              onCacheHtml={onCacheHtml}
             />
             {!isAnimating && message.content && (
               <div className="mt-1 flex gap-0.5">

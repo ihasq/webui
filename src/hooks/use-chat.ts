@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useCallback, useEffect, type SetStateAction } from "react";
 import { saveAttachments } from "./use-attachment-store";
 import { toast } from "sonner";
 
@@ -14,7 +14,7 @@ export interface Message {
   content: string;
   reasoning?: string;
   attachments?: Attachment[];
-  /** Compressed HTML cache for assistant messages (v2 storage) */
+  /** Legacy DOM cache retained only for stored-data compatibility. */
   cachedHtml?: string;
 }
 
@@ -59,11 +59,21 @@ export function useChat(
 ) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const messagesRef = useRef<Message[]>([]);
+  const isLoadingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const onMessagesChangeRef = useRef(onMessagesChange);
   onMessagesChangeRef.current = onMessagesChange;
   const configRef = useRef(config);
   configRef.current = config;
+
+  const updateMessages = useCallback((next: SetStateAction<Message[]>) => {
+    setMessages((previous) => {
+      const resolved = typeof next === "function" ? next(previous) : next;
+      messagesRef.current = resolved;
+      return resolved;
+    });
+  }, []);
 
   useEffect(() => {
     onMessagesChangeRef.current?.(messages);
@@ -94,14 +104,15 @@ export function useChat(
 
   const loadMessages = useCallback(
     (msgs: Message[] | ((prev: Message[]) => Message[])) => {
-      setMessages(msgs);
+      updateMessages(msgs);
     },
-    []
+    [updateMessages]
   );
 
   const stop = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    isLoadingRef.current = false;
     setIsLoading(false);
   }, []);
 
@@ -190,19 +201,27 @@ export function useChat(
           pendingContent = "";
           pendingReasoning = "";
 
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...m,
-                    content: contentToAdd ? m.content + contentToAdd : m.content,
-                    reasoning: reasoningToAdd
-                      ? (m.reasoning ?? "") + reasoningToAdd
-                      : m.reasoning,
-                  }
-                : m
-            )
-          );
+          updateMessages((prev) => {
+            const lastIndex = prev.length - 1;
+            const index =
+              prev[lastIndex]?.id === assistantId
+                ? lastIndex
+                : prev.findIndex((message) => message.id === assistantId);
+            if (index < 0) return prev;
+
+            const message = prev[index];
+            const next = prev.slice();
+            next[index] = {
+              ...message,
+              content: contentToAdd
+                ? message.content + contentToAdd
+                : message.content,
+              reasoning: reasoningToAdd
+                ? (message.reasoning ?? "") + reasoningToAdd
+                : message.reasoning,
+            };
+            return next;
+          });
         };
 
         const scheduleFlush = () => {
@@ -212,50 +231,87 @@ export function useChat(
           }
         };
 
-        while (true) {
+        const processSseLine = (line: string): boolean => {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith("data:")) return false;
+          const data = trimmed.slice(5).trimStart();
+          if (!data) return false;
+          if (data === "[DONE]") return true;
+
+          try {
+            const parsed = JSON.parse(data);
+            const delta = parsed.choices?.[0]?.delta;
+            if (!delta) return false;
+
+            const content = delta.content;
+            // Support multiple reasoning formats:
+            // - reasoning_content (DeepSeek, some providers)
+            // - reasoning_details (OpenRouter)
+            // - reasoning (generic)
+            let reasoning = delta.reasoning_content ?? delta.reasoning;
+
+            // OpenRouter returns reasoning_details as an array
+            if (delta.reasoning_details) {
+              const details = delta.reasoning_details;
+              if (Array.isArray(details)) {
+                reasoning = details
+                  .map((d: { content?: string; text?: string }) => d.content ?? d.text ?? "")
+                  .join("");
+              } else if (typeof details === "string") {
+                reasoning = details;
+              }
+            }
+
+            if (content) pendingContent += content;
+            if (reasoning) pendingReasoning += reasoning;
+            if (content || reasoning) scheduleFlush();
+          } catch {
+            // skip malformed JSON chunks
+          }
+          return false;
+        };
+
+        let streamFinished = false;
+        let transportClosed = false;
+        while (!streamFinished && !transportClosed) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            // Flush any bytes buffered internally by TextDecoder.
+            buffer += decoder.decode();
+            transportClosed = true;
+            continue;
+          }
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
 
           for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith("data: ")) continue;
-            const data = trimmed.slice(6);
-            if (data === "[DONE]") continue;
-
-            try {
-              const parsed = JSON.parse(data);
-              const delta = parsed.choices?.[0]?.delta;
-              if (delta) {
-                const content = delta.content;
-                // Support multiple reasoning formats:
-                // - reasoning_content (DeepSeek, some providers)
-                // - reasoning_details (OpenRouter)
-                // - reasoning (generic)
-                let reasoning = delta.reasoning_content ?? delta.reasoning;
-
-                // OpenRouter returns reasoning_details as an array
-                if (delta.reasoning_details) {
-                  const details = delta.reasoning_details;
-                  if (Array.isArray(details)) {
-                    reasoning = details
-                      .map((d: { content?: string; text?: string }) => d.content ?? d.text ?? "")
-                      .join("");
-                  } else if (typeof details === "string") {
-                    reasoning = details;
-                  }
-                }
-
-                if (content) pendingContent += content;
-                if (reasoning) pendingReasoning += reasoning;
-                if (content || reasoning) scheduleFlush();
-              }
-            } catch {
-              // skip malformed JSON chunks
+            if (processSseLine(line)) {
+              streamFinished = true;
+              break;
             }
+          }
+        }
+
+        // Some compatible APIs close the response without a trailing newline.
+        // That final SSE event must still be applied before the last flush.
+        if (!streamFinished) {
+          for (const line of buffer.split("\n")) {
+            if (processSseLine(line)) {
+              streamFinished = true;
+              break;
+            }
+          }
+        }
+
+        // [DONE] is the protocol terminator. Do not wait indefinitely for a
+        // compatible server to close its HTTP connection as well.
+        if (streamFinished && !transportClosed) {
+          try {
+            await reader.cancel();
+          } catch {
+            // The transport may have closed between [DONE] and cancellation.
           }
         }
 
@@ -272,25 +328,30 @@ export function useChat(
             description: errorMsg,
           });
           // Also update message content to show error
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? { ...m, content: `Error: ${errorMsg}` }
-                : m
-            )
-          );
+          updateMessages((prev) => {
+            const lastIndex = prev.length - 1;
+            const index =
+              prev[lastIndex]?.id === assistantId
+                ? lastIndex
+                : prev.findIndex((message) => message.id === assistantId);
+            if (index < 0) return prev;
+            const next = prev.slice();
+            next[index] = { ...prev[index], content: `Error: ${errorMsg}` };
+            return next;
+          });
         }
       } finally {
+        isLoadingRef.current = false;
         setIsLoading(false);
         abortRef.current = null;
       }
     },
-    []
+    [updateMessages]
   );
 
   const send = useCallback(
     async (content: string, attachments?: Attachment[]) => {
-      if ((!content.trim() && (!attachments || attachments.length === 0)) || isLoading) return;
+      if ((!content.trim() && (!attachments || attachments.length === 0)) || isLoadingRef.current) return;
 
       const userMessage: Message = {
         id: crypto.randomUUID(),
@@ -309,81 +370,87 @@ export function useChat(
         saveAttachments(userMessage.id, userMessage.attachments);
       }
 
-      setMessages((prev) => [...prev, userMessage, assistantMessage]);
+      const previousMessages = messagesRef.current;
+      updateMessages((prev) => [...prev, userMessage, assistantMessage]);
+      isLoadingRef.current = true;
       setIsLoading(true);
 
-      const history = [...messages, userMessage].map(messageToApi);
+      const history = [...previousMessages, userMessage].map(messageToApi);
 
       await streamResponse(history, assistantMessage.id);
     },
-    [isLoading, messages, streamResponse]
+    [streamResponse, updateMessages]
   );
 
   /** Edit a message in-place without re-requesting */
   const editMessage = useCallback(
     (messageId: string, newContent: string) => {
-      setMessages((prev) =>
+      updateMessages((prev) =>
         prev.map((m) =>
           m.id === messageId ? { ...m, content: newContent } : m
         )
       );
     },
-    []
+    [updateMessages]
   );
 
   /** Edit a user message, truncate everything after it, and re-request */
   const resend = useCallback(
     async (messageId: string, newContent: string) => {
-      if (isLoading) return;
+      if (isLoadingRef.current) return;
 
-      const idx = messages.findIndex((m) => m.id === messageId);
+      const currentMessages = messagesRef.current;
+      const idx = currentMessages.findIndex((m) => m.id === messageId);
       if (idx === -1) return;
 
-      const edited: Message = { ...messages[idx], content: newContent.trim() };
-      const kept = [...messages.slice(0, idx), edited];
+      const edited: Message = { ...currentMessages[idx], content: newContent.trim() };
+      const kept = [...currentMessages.slice(0, idx), edited];
       const assistantMessage: Message = {
         id: crypto.randomUUID(),
         role: "assistant",
         content: "",
       };
 
-      setMessages([...kept, assistantMessage]);
+      updateMessages([...kept, assistantMessage]);
+      isLoadingRef.current = true;
       setIsLoading(true);
 
       const history = kept.map(messageToApi);
       await streamResponse(history, assistantMessage.id);
     },
-    [isLoading, messages, streamResponse]
+    [streamResponse, updateMessages]
   );
 
   /** Regenerate an assistant response (re-request using messages up to the preceding user message) */
   const regenerate = useCallback(
     async (messageId: string) => {
-      if (isLoading) return;
+      if (isLoadingRef.current) return;
 
-      const idx = messages.findIndex((m) => m.id === messageId);
+      const currentMessages = messagesRef.current;
+      const idx = currentMessages.findIndex((m) => m.id === messageId);
       if (idx === -1) return;
 
-      const kept = messages.slice(0, idx);
+      const kept = currentMessages.slice(0, idx);
       const assistantMessage: Message = {
         id: crypto.randomUUID(),
         role: "assistant",
         content: "",
       };
 
-      setMessages([...kept, assistantMessage]);
+      updateMessages([...kept, assistantMessage]);
+      isLoadingRef.current = true;
       setIsLoading(true);
 
       const history = kept.map(messageToApi);
       await streamResponse(history, assistantMessage.id);
     },
-    [isLoading, messages, streamResponse]
+    [streamResponse, updateMessages]
   );
 
   const clear = useCallback(() => {
     stop();
-    setMessages([]);
-  }, [stop]);
+    updateMessages([]);
+  }, [stop, updateMessages]);
 
   return {
     messages,

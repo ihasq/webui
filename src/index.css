@@ -163,6 +163,12 @@
   }
 }
 
+/* Let the browser skip layout and paint work for long, off-screen history. */
+.chat-message {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 120px;
+}
+
 /* Input container: fixed on mobile, absolute on desktop */
 .input-container {
   position: fixed;

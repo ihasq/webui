@@ -1,4 +1,4 @@
-import { useRef, useState, memo, useCallback } from "react";
+import { useRef, useState, memo, useCallback, useMemo } from "react";
 import { MarqueeText } from "@/components/ui/marquee-text";
 import { ResizeHandle } from "@/components/ui/resize-handle";
 import { Button } from "@/components/ui/button";
@@ -172,7 +172,17 @@ const ConversationItem = memo(function ConversationItem({
       </div>
     </div>
   );
-});
+}, (previous, next) =>
+  previous.conv.id === next.conv.id &&
+  previous.conv.title === next.conv.title &&
+  previous.conv.pinned === next.conv.pinned &&
+  previous.conv.createdAt === next.conv.createdAt &&
+  previous.isActive === next.isActive &&
+  previous.onSelect === next.onSelect &&
+  previous.onDelete === next.onDelete &&
+  previous.onDuplicate === next.onDuplicate &&
+  previous.onTogglePin === next.onTogglePin
+);
 
 export const Sidebar = memo(function Sidebar({
   conversations,
@@ -193,25 +203,25 @@ export const Sidebar = memo(function Sidebar({
   const [searchQuery, setSearchQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const closeSidebarOnMobile = () => {
+  const closeSidebarOnMobile = useCallback(() => {
     if (window.innerWidth < 768) {
       onToggleOpen();
     }
-  };
+  }, [onToggleOpen]);
 
-  const handleNew = () => {
+  const handleNew = useCallback(() => {
     onNew();
     setSearchMode(false);
     setSearchQuery("");
     closeSidebarOnMobile();
-  };
+  }, [onNew, closeSidebarOnMobile]);
 
-  const handleSelect = (id: string) => {
+  const handleSelect = useCallback((id: string) => {
     onSelect(id, searchQuery || undefined);
     setSearchMode(false);
     setSearchQuery("");
     closeSidebarOnMobile();
-  };
+  }, [onSelect, searchQuery, closeSidebarOnMobile]);
 
   const enterSearchMode = () => {
     setSearchMode(true);
@@ -224,13 +234,15 @@ export const Sidebar = memo(function Sidebar({
   };
 
   // Filter conversations based on search query
-  const filteredConversations = searchQuery
-    ? conversations.filter((conv) =>
-        conv.messages.some((msg) =>
-          msg.content.toLowerCase().includes(searchQuery.toLowerCase())
-        )
+  const filteredConversations = useMemo(() => {
+    if (!searchQuery) return conversations;
+    const normalizedQuery = searchQuery.toLowerCase();
+    return conversations.filter((conv) =>
+      conv.messages.some((msg) =>
+        msg.content.toLowerCase().includes(normalizedQuery)
       )
-    : conversations;
+    );
+  }, [conversations, searchQuery]);
 
   return (
     <>

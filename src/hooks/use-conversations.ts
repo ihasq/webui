@@ -16,15 +16,38 @@ export interface Conversation {
 
 const STORAGE_KEY = "webui-conversations";
 
+function withoutLegacyHtmlCache(message: Message): Message {
+  if (!message.cachedHtml) return message;
+  const next = { ...message };
+  delete next.cachedHtml;
+  return next;
+}
+
+function stripLegacyHtmlCaches(conversations: Conversation[]): Conversation[] {
+  let changed = false;
+  const next = conversations.map((conversation) => {
+    if (!conversation.messages.some((message) => message.cachedHtml)) {
+      return conversation;
+    }
+    changed = true;
+    return {
+      ...conversation,
+      messages: conversation.messages.map(withoutLegacyHtmlCache),
+    };
+  });
+  return changed ? next : conversations;
+}
+
 // Strip base64 attachment data before saving to reduce storage size
 function stripAttachments(conversations: Conversation[]): Conversation[] {
   return conversations.map((c) => ({
     ...c,
     messages: c.messages.map((m) => {
-      if (!m.attachments?.length) return m;
+      const message = withoutLegacyHtmlCache(m);
+      if (!message.attachments?.length) return message;
       return {
-        ...m,
-        attachments: m.attachments.map((a) => ({
+        ...message,
+        attachments: message.attachments.map((a) => ({
           name: a.name,
           mimeType: a.mimeType,
           dataUrl: "", // strip data; full data stored separately via use-attachment-store
@@ -37,14 +60,15 @@ function stripAttachments(conversations: Conversation[]): Conversation[] {
 async function loadFromIdb(): Promise<Conversation[]> {
   try {
     const stored = await get<Conversation[]>(STORAGE_KEY);
-    if (stored) return stored;
+    if (stored) return stripLegacyHtmlCaches(stored);
     // Migrate from localStorage if exists
     const legacy = localStorage.getItem(STORAGE_KEY);
     if (legacy) {
       const parsed = JSON.parse(legacy) as Conversation[];
-      await set(STORAGE_KEY, parsed);
+      const migrated = stripLegacyHtmlCaches(parsed);
+      await set(STORAGE_KEY, migrated);
       localStorage.removeItem(STORAGE_KEY);
-      return parsed;
+      return migrated;
     }
   } catch {
     // ignore
@@ -131,15 +155,17 @@ export function useConversations() {
   const updateMessages = useCallback(
     (id: string, messages: Message[]) => {
       setConversations((prev) => {
-        const next = prev.map((c) => {
-          if (c.id !== id) return c;
-          const title =
-            c.title === "New chat"
-              ? messages.find((m) => m.role === "user")?.content.slice(0, 40) ??
-                c.title
-              : c.title;
-          return { ...c, messages, title };
-        });
+        const index = prev.findIndex((conversation) => conversation.id === id);
+        if (index === -1 || prev[index].messages === messages) return prev;
+
+        const conversation = prev[index];
+        const title =
+          conversation.title === "New chat"
+            ? messages.find((m) => m.role === "user")?.content.slice(0, 40) ??
+              conversation.title
+            : conversation.title;
+        const next = prev.slice();
+        next[index] = { ...conversation, messages, title };
         // Use debounced save to avoid stuttering during streaming
         debouncedSave(next);
         return next;

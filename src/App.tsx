@@ -1,16 +1,94 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import {
+  lazy,
+  memo,
+  startTransition,
+  Suspense,
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+} from "react";
 import { useChat, defaultParams, type ChatConfig, type Attachment, type Message } from "@/hooks/use-chat";
 import { loadAttachments } from "@/hooks/use-attachment-store";
 import { useConversations, type Conversation } from "@/hooks/use-conversations";
 import { useAgents, type Agent } from "@/hooks/use-agents";
-import { ChatMessage } from "@/components/chat-message";
 import { Sidebar } from "@/components/sidebar";
 import { Toaster } from "@/components/ui/sonner";
 import { SettingsSidebar } from "@/components/settings-sidebar";
 import { UpdatePrompt } from "@/components/update-prompt";
 import { useUpdateChecker } from "@/hooks/use-update-checker";
 import { ChatInput } from "@/components/chat-input";
-import { compressHtml } from "@/lib/html-compression";
+
+// Markdown, syntax highlighting, math and Mermaid are sizeable. Keep them out
+// of the initial render path until a conversation actually has messages.
+const ChatMessage = lazy(() =>
+  import("@/components/chat-message").then((module) => ({
+    default: module.ChatMessage,
+  }))
+);
+
+const CONVERSATION_SYNC_INTERVAL_MS = 250;
+
+interface SettledMessagesProps {
+  messages: Message[];
+  endIndex: number;
+  isLoading: boolean;
+  onEdit: (id: string, content: string) => void;
+  onResend: (id: string, content: string) => Promise<void>;
+  onRegenerate: (id: string) => Promise<void>;
+  searchHighlight: string | null;
+  onHighlightShown: () => void;
+}
+
+// During streaming, every object before endIndex is referentially stable.
+// Keep that history out of the hot render path and reconcile only the active
+// assistant message below it.
+const SettledMessages = memo(function SettledMessages({
+  messages,
+  endIndex,
+  isLoading,
+  onEdit,
+  onResend,
+  onRegenerate,
+  searchHighlight,
+  onHighlightShown,
+}: SettledMessagesProps) {
+  const rows = [];
+  for (let index = 0; index < endIndex; index++) {
+    const message = messages[index];
+    rows.push(
+      <ChatMessage
+        key={message.id}
+        message={message}
+        isAnimating={false}
+        isLoading={isLoading}
+        onEdit={onEdit}
+        onResend={onResend}
+        onRegenerate={onRegenerate}
+        searchHighlight={searchHighlight}
+        onHighlightShown={onHighlightShown}
+      />
+    );
+  }
+  return rows;
+}, (previous, next) => {
+  if (
+    previous.endIndex !== next.endIndex ||
+    previous.isLoading !== next.isLoading ||
+    previous.onEdit !== next.onEdit ||
+    previous.onResend !== next.onResend ||
+    previous.onRegenerate !== next.onRegenerate ||
+    previous.searchHighlight !== next.searchHighlight ||
+    previous.onHighlightShown !== next.onHighlightShown
+  ) {
+    return false;
+  }
+
+  for (let index = 0; index < next.endIndex; index++) {
+    if (previous.messages[index] !== next.messages[index]) return false;
+  }
+  return true;
+});
 
 /** Generate a URL hash for a conversation: first user prompt + UUID */
 function generateConversationHash(conv: Conversation): string {
@@ -100,17 +178,66 @@ export default function App() {
   } = useConversations();
 
   const activeIdRef = useRef(activeId);
-  activeIdRef.current = activeId;
   const conversationsRef = useRef(conversations);
-  conversationsRef.current = conversations;
+  const conversationActionsRef = useRef({
+    createConversation,
+    deleteConversation,
+    duplicateConversation,
+    togglePin,
+  });
+  const pendingConversationSyncRef = useRef<{
+    id: string;
+    messages: Message[];
+  } | null>(null);
+  const conversationSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Save messages to conversation store (one-way: chat → store)
+  useEffect(() => {
+    activeIdRef.current = activeId;
+    conversationsRef.current = conversations;
+    conversationActionsRef.current = {
+      createConversation,
+      deleteConversation,
+      duplicateConversation,
+      togglePin,
+    };
+  }, [
+    activeId,
+    conversations,
+    createConversation,
+    deleteConversation,
+    duplicateConversation,
+    togglePin,
+  ]);
+
+  const flushConversationMessages = useCallback(() => {
+    if (conversationSyncTimerRef.current) {
+      clearTimeout(conversationSyncTimerRef.current);
+      conversationSyncTimerRef.current = null;
+    }
+    const pending = pendingConversationSyncRef.current;
+    if (!pending) return;
+    pendingConversationSyncRef.current = null;
+    startTransition(() => {
+      updateMessages(pending.id, pending.messages);
+    });
+  }, [updateMessages]);
+
+  // The chat view owns the live 60fps state. Mirror it into conversation
+  // storage at a lower priority and frequency so the sidebar and persistence
+  // layers do not join every token render.
   const onMessagesChange = useCallback(
-    (msgs: import("@/hooks/use-chat").Message[]) => {
+    (msgs: Message[]) => {
       const id = activeIdRef.current;
-      if (id) updateMessages(id, msgs);
+      if (!id) return;
+      pendingConversationSyncRef.current = { id, messages: msgs };
+      if (!conversationSyncTimerRef.current) {
+        conversationSyncTimerRef.current = setTimeout(
+          flushConversationMessages,
+          CONVERSATION_SYNC_INTERVAL_MS
+        );
+      }
     },
-    [updateMessages]
+    [flushConversationMessages]
   );
 
   const {
@@ -118,7 +245,20 @@ export default function App() {
     editMessage, resend, regenerate,
   } = useChat(config, onMessagesChange);
 
+  useEffect(() => {
+    if (!isLoading) flushConversationMessages();
+  }, [isLoading, flushConversationMessages]);
+
+  useEffect(() => {
+    return () => {
+      if (conversationSyncTimerRef.current) {
+        clearTimeout(conversationSyncTimerRef.current);
+      }
+    };
+  }, []);
+
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messageListRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
@@ -228,13 +368,33 @@ export default function App() {
     };
   }, []);
 
-  // Auto-scroll to bottom when messages change, if user is at bottom
+  // Follow actual layout growth (including the animated Markdown renderer)
+  // instead of forcing a scrollHeight read on every network token update.
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el && shouldAutoScrollRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [messages]);
+    const list = messageListRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+
+    let frameId: number | null = null;
+    const scrollToBottom = () => {
+      if (!shouldAutoScrollRef.current || frameId !== null) return;
+      frameId = requestAnimationFrame(() => {
+        frameId = null;
+        const scroller = scrollRef.current;
+        if (scroller && shouldAutoScrollRef.current) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      });
+    };
+
+    const observer = new ResizeObserver(scrollToBottom);
+    observer.observe(list);
+    scrollToBottom();
+
+    return () => {
+      observer.disconnect();
+      if (frameId !== null) cancelAnimationFrame(frameId);
+    };
+  }, []);
 
   // Track scroll position to determine if user is at bottom
   const handleScroll = useCallback(() => {
@@ -270,6 +430,7 @@ export default function App() {
   // Internal: load conversation messages without hash update
   const loadConversation = useCallback(
     (conv: Conversation) => {
+      flushConversationMessages();
       selectConversation(conv.id);
       const msgs = conv.messages ?? [];
       loadMessages(msgs);
@@ -293,17 +454,20 @@ export default function App() {
           }
         };
 
-        requestIdleCallback?.(() => hydrateInBackground()) ??
+        if (typeof window.requestIdleCallback === "function") {
+          window.requestIdleCallback(() => hydrateInBackground());
+        } else {
           setTimeout(() => hydrateInBackground(), 100);
+        }
       }
     },
-    [selectConversation, loadMessages]
+    [flushConversationMessages, selectConversation, loadMessages]
   );
 
   // Select conversation: load its messages with attachment hydration and update URL hash
   const handleSelect = useCallback(
     (id: string, searchQuery?: string) => {
-      const conv = conversations.find((c) => c.id === id);
+      const conv = conversationsRef.current.find((c) => c.id === id);
       if (!conv) return;
 
       // Update URL hash
@@ -315,7 +479,7 @@ export default function App() {
 
       loadConversation(conv);
     },
-    [conversations, loadConversation]
+    [loadConversation]
   );
 
   // Track if initial hash navigation has been done
@@ -346,6 +510,7 @@ export default function App() {
     const handleHashChange = async () => {
       const hash = window.location.hash.slice(1);
       if (!hash) {
+        flushConversationMessages();
         newChat();
         clear();
         return;
@@ -356,6 +521,7 @@ export default function App() {
         await loadConversation(conv);
       } else {
         // Hash doesn't match any conversation: clear hash
+        flushConversationMessages();
         window.history.replaceState(null, "", window.location.pathname);
         newChat();
         clear();
@@ -364,14 +530,15 @@ export default function App() {
 
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
-  }, [loadConversation, newChat, clear]);
+  }, [loadConversation, newChat, clear, flushConversationMessages]);
 
   // New chat: clear messages, deselect, and clear URL hash
   const handleNew = useCallback(() => {
+    flushConversationMessages();
     newChat();
     clear();
     window.history.replaceState(null, "", window.location.pathname);
-  }, [newChat, clear]);
+  }, [flushConversationMessages, newChat, clear]);
 
   // Keyboard shortcut: Ctrl+Shift+O for new chat
   useEffect(() => {
@@ -388,22 +555,27 @@ export default function App() {
   // Delete conversation: if active, also clear messages and hash
   const handleDelete = useCallback(
     (id: string) => {
-      deleteConversation(id);
+      flushConversationMessages();
+      conversationActionsRef.current.deleteConversation(id);
       if (activeIdRef.current === id) {
         clear();
         window.history.replaceState(null, "", window.location.pathname);
       }
     },
-    [deleteConversation, clear]
+    [clear, flushConversationMessages]
   );
 
   // Duplicate conversation and load the copy
   const handleDuplicate = useCallback(
     (id: string) => {
-      duplicateConversation(id);
+      conversationActionsRef.current.duplicateConversation(id);
     },
-    [duplicateConversation]
+    []
   );
+
+  const handleTogglePin = useCallback((id: string) => {
+    conversationActionsRef.current.togglePin(id);
+  }, []);
 
   const handleSend = useCallback(
     (content: string, attachments?: Attachment[]) => {
@@ -413,7 +585,7 @@ export default function App() {
       const isNewConversation = !convId;
 
       if (!convId) {
-        convId = createConversation();
+        convId = conversationActionsRef.current.createConversation();
         activeIdRef.current = convId;
       }
 
@@ -428,7 +600,7 @@ export default function App() {
         window.history.replaceState(null, "", `#${hash}`);
       }
     },
-    [isLoading, createConversation, chatSend]
+    [isLoading, chatSend]
   );
 
   const handleResend = useCallback(
@@ -445,20 +617,6 @@ export default function App() {
       await regenerate(messageId);
     },
     [regenerate]
-  );
-
-  // Cache rendered HTML for v2 storage
-  const handleCacheHtml = useCallback(
-    async (messageId: string, html: string) => {
-      const compressed = await compressHtml(html);
-      // Update message with cached HTML
-      loadMessages((prev: Message[]) =>
-        prev.map((msg) =>
-          msg.id === messageId ? { ...msg, cachedHtml: compressed } : msg
-        )
-      );
-    },
-    [loadMessages]
   );
 
   const handleAgentSelectFromInput = useCallback(
@@ -480,6 +638,15 @@ export default function App() {
     setActiveAgentId(null);
   }, []);
 
+  const handleHighlightShown = useCallback(() => {
+    setSearchHighlight(null);
+  }, []);
+
+  const lastMessage = messages.at(-1);
+  const streamingMessage =
+    isLoading && lastMessage?.role === "assistant" ? lastMessage : null;
+  const settledMessageCount = messages.length - (streamingMessage ? 1 : 0);
+
   return (
     <div className="fixed inset-0 flex overflow-hidden bg-background">
       <Sidebar
@@ -489,7 +656,7 @@ export default function App() {
         onNew={handleNew}
         onDelete={handleDelete}
         onDuplicate={handleDuplicate}
-        onTogglePin={togglePin}
+        onTogglePin={handleTogglePin}
         isDark={isDark}
         onToggleDark={handleToggleDark}
         isOpen={sidebarOpen}
@@ -502,30 +669,43 @@ export default function App() {
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Messages */}
         <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto pb-32">
-          <div className="mx-auto max-w-3xl">
+          <div ref={messageListRef} className="mx-auto max-w-3xl">
             {messages.length === 0 ? (
               <div className="flex h-[60vh] items-center justify-center text-muted-foreground">
                 <p>Send a message to start a conversation.</p>
               </div>
             ) : (
-              messages.map((msg, i) => (
-                <ChatMessage
-                  key={msg.id}
-                  message={msg}
-                  isAnimating={
-                    isLoading &&
-                    msg.role === "assistant" &&
-                    i === messages.length - 1
-                  }
+              <Suspense
+                fallback={
+                  <div className="px-4 py-6 text-sm text-muted-foreground">
+                    Loading conversation…
+                  </div>
+                }
+              >
+                <SettledMessages
+                  messages={messages}
+                  endIndex={settledMessageCount}
                   isLoading={isLoading}
                   onEdit={editMessage}
                   onResend={handleResend}
                   onRegenerate={handleRegenerate}
-                  onCacheHtml={handleCacheHtml}
                   searchHighlight={searchHighlight}
-                  onHighlightShown={() => setSearchHighlight(null)}
+                  onHighlightShown={handleHighlightShown}
                 />
-              ))
+                {streamingMessage && (
+                  <ChatMessage
+                    key={streamingMessage.id}
+                    message={streamingMessage}
+                    isAnimating
+                    isLoading
+                    onEdit={editMessage}
+                    onResend={handleResend}
+                    onRegenerate={handleRegenerate}
+                    searchHighlight={searchHighlight}
+                    onHighlightShown={handleHighlightShown}
+                  />
+                )}
+              </Suspense>
             )}
           </div>
         </div>

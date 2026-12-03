@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 
 const MAX_BUFFER = 20; // Maximum characters of delay
 const BASE_CHARS_PER_SECOND = 60; // Base typing speed
-const FLUSH_CHARS_PER_SECOND = 200; // Speed when flushing after stream ends
+const RENDER_INTERVAL_MS = 1000 / 60;
 
 /**
  * Smoothly reveals text character-by-character with a natural typing feel.
@@ -21,26 +21,38 @@ export function useAnimatedText(
 
   const lenRef = useRef(displayedLen);
   const contentRef = useRef(content);
-  const isStreamingRef = useRef(isStreaming);
   const accumulatorRef = useRef(0); // Sub-character accumulator for smooth animation
-
-  // Keep refs in sync (no extra renders)
-  contentRef.current = content;
-  isStreamingRef.current = isStreaming;
+  const animationFrameRef = useRef<number | null>(null);
+  const isAnimatingRef = useRef(false);
 
   useEffect(() => {
-    // Nothing to animate for already-complete messages
-    if (!isStreamingRef.current && lenRef.current >= contentRef.current.length) {
+    contentRef.current = content;
+
+    // The network stream is authoritative. Once it ends, stop the reveal loop
+    // and let the render below display the complete response immediately.
+    if (!isStreaming) {
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+      animationFrameRef.current = null;
+      isAnimatingRef.current = false;
+      accumulatorRef.current = 0;
+      lenRef.current = content.length;
       return;
     }
 
-    let raf: number;
+    // An existing loop reads the latest refs. Starting another loop here
+    // would duplicate work whenever a network chunk arrives.
+    if (isAnimatingRef.current || lenRef.current >= content.length) return;
+
+    isAnimatingRef.current = true;
     let prev: number | undefined;
+    let lastRender = 0;
 
     const tick = (now: number) => {
       if (prev === undefined) {
         prev = now;
-        raf = requestAnimationFrame(tick);
+        animationFrameRef.current = requestAnimationFrame(tick);
         return;
       }
 
@@ -51,13 +63,10 @@ export function useAnimatedText(
       const remaining = target - lenRef.current;
 
       if (remaining > 0) {
-        // Calculate speed based on buffer size and streaming state
+        // Calculate speed based on the pending buffer size.
         let charsPerSecond: number;
 
-        if (!isStreamingRef.current) {
-          // Streaming ended - flush remaining content quickly
-          charsPerSecond = FLUSH_CHARS_PER_SECOND;
-        } else if (remaining > MAX_BUFFER) {
+        if (remaining > MAX_BUFFER) {
           // Buffer exceeded - accelerate to catch up smoothly
           // Use exponential scaling for smooth acceleration
           const excess = remaining - MAX_BUFFER;
@@ -73,32 +82,40 @@ export function useAnimatedText(
         accumulatorRef.current += charsPerSecond * dt;
 
         // Only advance when we have at least 1 full character
-        if (accumulatorRef.current >= 1) {
+        if (
+          accumulatorRef.current >= 1 &&
+          now - lastRender >= RENDER_INTERVAL_MS
+        ) {
           const advance = Math.min(Math.floor(accumulatorRef.current), remaining);
           accumulatorRef.current -= advance;
           lenRef.current = lenRef.current + advance;
+          lastRender = now;
           setDisplayedLen(lenRef.current);
         }
 
-        raf = requestAnimationFrame(tick);
-      } else if (isStreamingRef.current) {
-        // Caught up but still streaming — wait for more tokens
-        accumulatorRef.current = 0; // Reset accumulator when caught up
-        raf = requestAnimationFrame(tick);
+        animationFrameRef.current = requestAnimationFrame(tick);
+      } else {
+        accumulatorRef.current = 0;
+        isAnimatingRef.current = false;
+        animationFrameRef.current = null;
       }
-      // else: streaming done & fully caught up → stop loop
+      // Once caught up, stop polling. A new content length restarts the effect.
     };
 
-    raf = requestAnimationFrame(tick);
+    animationFrameRef.current = requestAnimationFrame(tick);
+  }, [content, isStreaming]);
+
+  useEffect(() => {
     return () => {
-      cancelAnimationFrame(raf);
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+      isAnimatingRef.current = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // After streaming ends and animation has caught up, return the
-  // original string directly (avoids a stale slice).
-  if (!isStreaming && lenRef.current >= content.length) {
+  // Never leave the completed response waiting behind the visual reveal.
+  if (!isStreaming) {
     return content;
   }
 
